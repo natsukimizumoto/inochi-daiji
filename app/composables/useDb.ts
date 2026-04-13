@@ -50,6 +50,13 @@ class InochiDaijiDB extends Dexie {
       daily_logs: 'id, dogId, logDate, [dogId+logDate]',
       photos: 'id, dogId, logDate'
     })
+
+    // v2: add compound index to photos
+    this.version(2).stores({
+      dogs: 'id, name',
+      daily_logs: 'id, dogId, logDate, [dogId+logDate]',
+      photos: 'id, dogId, logDate, [dogId+logDate]'
+    })
   }
 }
 

@@ -1,180 +1,362 @@
 <script setup lang="ts">
-definePageMeta({ ssr: false })
-import { db, type Dog, type DailyLog } from '~/composables/useDb'
+definePageMeta({ ssr: false, layout: 'default' })
+
+import { db, type DailyLog } from '~/composables/useDb'
+import { useDogStore } from '~/composables/useDogStore'
+import { useDogModal } from '~/composables/useDogModal'
+import { useJst } from '~/composables/useJst'
+import { useWeightValidation } from '~/composables/useWeightValidation'
 import { v4 as uuidv4 } from 'uuid'
 
-const dogs = ref<Dog[]>([])
-const selectedDogId = ref<string>('')
+const { selectedDogId, selectedDog, dogs } = useDogStore()
+const { open: openDogModal } = useDogModal()
+const { todayJst, formatJp, lastNDays, formatShort } = useJst()
+const { validateWeight } = useWeightValidation()
 
-const weight = ref<string>('') // 入力は文字で受けて後で数値化
-const memo = ref<string>('')
+const today = todayJst()
 
-const status = ref<string>('')
+// ── 今日のログ ──
+const todayLog = ref<DailyLog | null>(null)
+const weight = ref('')
+const memo = ref('')
+const formError = ref('')
+const saveStatus = ref<'idle' | 'saving' | 'saved'>('idle')
 
-// JSTの「今日」を YYYY-MM-DD で作る（Phase0はJST固定）
-const todayJst = () => {
-  const now = new Date()
-  const jst = new Date(now.getTime() + 9 * 60 * 60 * 1000)
-  return jst.toISOString().slice(0, 10)
-}
-
-const loadDogs = async () => {
-  dogs.value = await db.dogs.toArray()
-  if (!selectedDogId.value && dogs.value.length) {
-    selectedDogId.value = dogs.value[0].id
+const loadTodayLog = async () => {
+  if (!selectedDogId.value) { todayLog.value = null; return }
+  const log = await db.daily_logs
+    .where('[dogId+logDate]')
+    .equals([selectedDogId.value, today])
+    .first()
+  todayLog.value = log ?? null
+  if (log) {
+    weight.value = log.weight != null ? String(log.weight) : ''
+    memo.value = log.memo ?? ''
+  } else {
+    weight.value = ''
+    memo.value = ''
   }
 }
 
-const addDog = async () => {
-  await db.dogs.add({
-    id: uuidv4(),
-    name: `しーたん${dogs.value.length + 1}`,
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString()
-  })
-  await loadDogs()
-}
-
-const clearDogs = async () => {
-  await db.dogs.clear()
-  await db.daily_logs.clear()
-  selectedDogId.value = ''
-  status.value = 'dogs/daily_logs を全削除しました'
-  await loadDogs()
-}
-
-const validateWeight = (v: string) => {
-  if (v.trim() === '') return { ok: true, value: undefined as number | undefined } // 未入力OK
-  const num = Number(v)
-  if (Number.isNaN(num)) return { ok: false, message: '体重は数値で入力してください' }
-  if (num <= 0) return { ok: false, message: '体重は0より大きい値にしてください' }
-  if (num < 0.1 || num > 30) return { ok: false, message: '体重は0.1〜30kgの範囲にしてください' }
-  // 0.01kg単位まで（10g）に丸め
-  const rounded = Math.round(num * 100) / 100
-  return { ok: true, value: rounded }
-}
-
-const upsertTodayLog = async () => {
-  status.value = ''
-  if (!selectedDogId.value) {
-    status.value = '犬を選択してください'
-    return
-  }
+const saveLog = async () => {
+  formError.value = ''
+  if (!selectedDogId.value) return
 
   const vd = validateWeight(weight.value)
-  if (!vd.ok) {
-    status.value = vd.message!
-    return
-  }
+  if (!vd.ok) { formError.value = vd.message; return }
 
-  const logDate = todayJst()
+  saveStatus.value = 'saving'
   const nowIso = new Date().toISOString()
 
-  // 同一犬・同一日があれば更新（編集へ誘導の簡易版）
   const existing = await db.daily_logs
     .where('[dogId+logDate]')
-    .equals([selectedDogId.value, logDate])
+    .equals([selectedDogId.value, today])
     .first()
 
   if (existing) {
     await db.daily_logs.update(existing.id, {
       weight: vd.value,
-      memo: memo.value || undefined,
+      memo: memo.value.trim() || undefined,
       updatedAt: nowIso
     })
-    status.value = `✅ 既存ログを更新しました（${logDate}）`
-    return
+  } else {
+    await db.daily_logs.add({
+      id: uuidv4(),
+      dogId: selectedDogId.value,
+      logDate: today,
+      weight: vd.value,
+      memo: memo.value.trim() || undefined,
+      createdAt: nowIso,
+      updatedAt: nowIso
+    })
   }
 
-  const newLog: DailyLog = {
-    id: uuidv4(),
-    dogId: selectedDogId.value,
-    logDate,
-    weight: vd.value,
-    memo: memo.value || undefined,
-    createdAt: nowIso,
-    updatedAt: nowIso
-  }
-
-  await db.daily_logs.add(newLog)
-  status.value = `✅ 新規ログを作成しました（${logDate}）`
-}
-
-const todayLog = ref<DailyLog | null>(null)
-
-const loadTodayLog = async () => {
-  if (!selectedDogId.value) {
-    todayLog.value = null
-    return
-  }
-  const logDate = todayJst()
-  todayLog.value =
-    (await db.daily_logs
-      .where('[dogId+logDate]')
-      .equals([selectedDogId.value, logDate])
-      .first()) ?? null
-}
-
-watch(selectedDogId, () => {
-  loadTodayLog()
-})
-await loadTodayLog()
-
-onMounted(async () => {
-  await loadDogs()
   await loadTodayLog()
+  await loadChartData()
+  saveStatus.value = 'saved'
+  setTimeout(() => { saveStatus.value = 'idle' }, 2000)
+}
+
+// ── 体重グラフ（直近7日） ──
+const chartLabels = ref<string[]>([])
+const chartData = ref<(number | null)[]>([])
+
+const loadChartData = async () => {
+  if (!selectedDogId.value) {
+    chartLabels.value = []
+    chartData.value = []
+    return
+  }
+  const days = lastNDays(7)
+  const fromDate = days[0]
+  const toDate = days[days.length - 1]
+
+  const logs = await db.daily_logs
+    .where('dogId').equals(selectedDogId.value)
+    .filter(l => l.logDate >= fromDate && l.logDate <= toDate)
+    .toArray()
+
+  const logMap = new Map(logs.map(l => [l.logDate, l.weight ?? null]))
+
+  chartLabels.value = days.map(d => formatShort(d))
+  chartData.value = days.map(d => logMap.get(d) ?? null)
+}
+
+// ── 初期化 ──
+onMounted(async () => {
+  await loadTodayLog()
+  await loadChartData()
 })
+
+watch(selectedDogId, async () => {
+  await loadTodayLog()
+  await loadChartData()
+})
+
+const hasWeight = computed(() => todayLog.value?.weight != null)
+const hasMemo = computed(() => !!todayLog.value?.memo)
+const hasAnyLog = computed(() => hasWeight.value || hasMemo.value)
+const chartHasData = computed(() => chartData.value.some(v => v != null))
 </script>
 
 <template>
-  <div style="padding:40px; max-width:720px">
-    <h1>いのちだいじ MVP</h1>
+  <div class="dashboard">
 
-    <div style="display:flex; gap:8px; margin:16px 0;">
-      <button @click="addDog">犬を追加</button>
-      <button @click="clearDogs">全削除</button>
-      <button @click="loadDogs">再読み込み</button>
+    <!-- 犬未登録 -->
+    <div v-if="dogs.length === 0" class="empty-state">
+      <span class="material-icons empty-icon">pets</span>
+      <p class="empty-title">まだ犬が登録されていません</p>
+      <p class="empty-desc">愛犬を登録して健康記録をはじめましょう</p>
+      <button class="btn btn-primary" @click="openDogModal()">犬を登録する</button>
     </div>
 
-    <h2>犬選択</h2>
-    <select v-model="selectedDogId" style="padding:6px; min-width:240px">
-      <option v-for="d in dogs" :key="d.id" :value="d.id">
-        {{ d.name }}
-      </option>
-    </select>
+    <template v-else-if="selectedDog">
+      <!-- 今日の日付 -->
+      <p class="today-label">{{ formatJp(today) }}</p>
 
-    <hr style="margin:20px 0;" />
+      <!-- 今日のログカード -->
+      <section class="card today-card">
+        <div class="card-header">
+          <h2 class="card-title">今日のログ</h2>
+          <NuxtLink
+            v-if="todayLog"
+            :to="`/logs/${today}?dogId=${selectedDogId}`"
+            class="detail-link"
+          >
+            詳細・写真 →
+          </NuxtLink>
+        </div>
 
-    <h2>今日のログ（{{ todayJst() }}）</h2>
+        <div class="form-group">
+          <label class="form-label">体重 (kg)</label>
+          <input
+            v-model="weight"
+            type="number"
+            inputmode="decimal"
+            step="0.01"
+            min="0.1"
+            max="30"
+            placeholder="例: 3.25"
+            class="form-input"
+          />
+        </div>
 
-    <p v-if="todayLog">
-      <b>保存済み：</b>
-      体重={{ todayLog.weight ?? '未入力' }} / メモ={{ todayLog.memo ?? '未入力' }}
-    </p>
-    <p v-else>未作成です</p>
+        <div class="form-group">
+          <label class="form-label">メモ</label>
+          <textarea
+            v-model="memo"
+            rows="2"
+            placeholder="体調・食欲など（任意）"
+            class="form-textarea"
+          />
+        </div>
 
-    <div style="display:flex; flex-direction:column; gap:10px; margin-top:12px">
-      <label>
-        体重(kg)
-        <input v-model="weight" inputmode="decimal" placeholder="例: 3.25" style="margin-left:8px; padding:6px;" />
-      </label>
+        <div v-if="formError" class="form-error">{{ formError }}</div>
 
-      <label>
-        メモ
-        <textarea v-model="memo" rows="3" placeholder="任意" style="display:block; width:100%; padding:8px; margin-top:6px;"></textarea>
-      </label>
+        <button
+          class="btn btn-primary btn-full"
+          @click="saveLog"
+          :disabled="saveStatus === 'saving'"
+        >
+          <template v-if="saveStatus === 'saving'">保存中…</template>
+          <template v-else-if="saveStatus === 'saved'">✓ 保存しました</template>
+          <template v-else>{{ todayLog ? '更新する' : '今日のログを保存' }}</template>
+        </button>
+      </section>
 
-      <button @click="upsertTodayLog" style="padding:10px 14px;">保存（新規/更新）</button>
-
-      <p v-if="status" style="margin:0; padding:10px; background:#f5f5f5;">{{ status }}</p>
-    </div>
-    <NuxtLink to="/history">履歴一覧へ</NuxtLink>
-    <hr style="margin:20px 0;" />
-
-    <h2>犬一覧</h2>
-    <ul v-if="dogs.length">
-      <li v-for="d in dogs" :key="d.id">{{ d.name }} ({{ d.id }})</li>
-    </ul>
-    <p v-else>まだ犬がいません</p>
+      <!-- 体重グラフ -->
+      <section class="card chart-card">
+        <h2 class="card-title">体重推移（直近7日）</h2>
+        <template v-if="chartHasData">
+          <WeightChart
+            :labels="chartLabels"
+            :data="chartData"
+            :target-min="selectedDog.targetMin"
+            :target-max="selectedDog.targetMax"
+          />
+        </template>
+        <p v-else class="chart-empty">体重データがありません</p>
+      </section>
+    </template>
   </div>
 </template>
+
+<style scoped>
+.dashboard {
+  padding-top: 8px;
+}
+
+.empty-state {
+  text-align: center;
+  padding: 48px 16px;
+}
+
+.empty-icon {
+  font-size: 56px;
+  color: #a5d6a7;
+  display: block;
+  margin: 0 0 12px;
+}
+
+.empty-title {
+  font-size: 17px;
+  font-weight: 700;
+  margin: 0 0 8px;
+}
+
+.empty-desc {
+  font-size: 14px;
+  color: #666;
+  margin: 0 0 24px;
+}
+
+.today-label {
+  font-size: 13px;
+  color: #777;
+  margin: 0 0 12px;
+}
+
+.card {
+  background: #fff;
+  border-radius: 12px;
+  padding: 16px;
+  margin-bottom: 14px;
+  box-shadow: 0 1px 4px rgba(0,0,0,.08);
+}
+
+.card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+.card-title {
+  font-size: 15px;
+  font-weight: 700;
+  margin: 0 0 12px;
+}
+
+.card-header .card-title {
+  margin: 0;
+}
+
+.detail-link {
+  font-size: 13px;
+  color: #2E7D32;
+  text-decoration: none;
+}
+
+.form-group {
+  margin-bottom: 12px;
+}
+
+.form-label {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  color: #555;
+  margin-bottom: 5px;
+}
+
+.form-input {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid #ddd;
+  border-radius: 8px;
+  font-size: 16px;
+  transition: border-color .15s;
+  -webkit-appearance: none;
+}
+
+.form-input:focus {
+  outline: none;
+  border-color: #2E7D32;
+  box-shadow: 0 0 0 3px rgba(46,125,50,.12);
+}
+
+.form-textarea {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid #ddd;
+  border-radius: 8px;
+  font-size: 15px;
+  font-family: inherit;
+  resize: vertical;
+  transition: border-color .15s;
+}
+
+.form-textarea:focus {
+  outline: none;
+  border-color: #2E7D32;
+  box-shadow: 0 0 0 3px rgba(46,125,50,.12);
+}
+
+.form-error {
+  font-size: 13px;
+  color: #c0392b;
+  margin-bottom: 10px;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px 20px;
+  border-radius: 8px;
+  font-size: 15px;
+  font-weight: 600;
+  cursor: pointer;
+  border: none;
+  transition: background .15s, opacity .15s;
+}
+
+.btn:disabled {
+  opacity: .55;
+  cursor: default;
+}
+
+.btn-primary {
+  background: #2E7D32;
+  color: #fff;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: #256428;
+}
+
+.btn-full {
+  width: 100%;
+}
+
+.chart-card .card-title {
+  margin-bottom: 14px;
+}
+
+.chart-empty {
+  text-align: center;
+  color: #999;
+  font-size: 13px;
+  padding: 24px 0;
+}
+</style>
