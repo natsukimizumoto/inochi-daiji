@@ -110,28 +110,38 @@ Phase1では以下を実装しない：
 
 ---
 
-## 3.2 バックエンド
+## 3.2 バックエンド（Supabase）
 
-- **フレームワーク**：Laravel（REST API）
-- **認証**：Laravel Sanctum または JWT
-- **データベース**：MySQL / PostgreSQL
-- **画像保存**：AWS S3 等のクラウドストレージ
+- **BaaS**：Supabase
+- **認証**：Supabase Auth（メール/パスワード）
+- **データベース**：Supabase PostgreSQL + RLS（Row Level Security）
+- **画像保存**：Supabase Storage
+- **クライアント**：`@supabase/supabase-js`
 
 ### 技術選定理由
 
-- 公開運用ではユーザー認証と永続保存が必須である
-- 犬・日次ログ・スケジュール・共有メンバーを一貫して管理するため、APIとRDB構成が適している
-- Laravelは認証、バリデーション、ストレージ連携の実装がしやすく、運用フェーズに向いている
+- 認証・DB・ストレージ・権限制御をひとつのプラットフォームで賄える
+- Laravelバックエンドを別途用意せずに公開運用基盤を成立させられる
+- RLSによりサーバーサイドコードなしでユーザーデータを安全に分離できる
+- Supabase StorageはS3互換で、将来的な移行コストが低い
+- 無料枠でMVP検証が可能であり、スケール時に段階的にコスト調整できる
+
+### Supabase 構成方針
+
+- **RLS（Row Level Security）** をすべてのテーブルに適用
+  - ユーザーは自分が所有または共有された犬のデータのみ参照・編集できる
+- **Auth** はメール/パスワード認証のみ（Phase1）
+  - OAuth（Google等）はPhase2以降で追加を検討
+- **Storage** は `dog-photos` バケットを作成し、ログごとにフォルダ管理
 
 ---
 
 ## 3.3 グラフ可視化
 
-- **ライブラリ**：Chart.js（vue-chartjs）
+- **ライブラリ**：Chart.js
 
 ### 技術選定理由
 
-- Phase1でも中心となる可視化は体重推移である
 - Phase0から継続利用できる
 - 7日 / 30日単位などの表示拡張にも対応しやすい
 - 過度な分析UIを作らず、シンプルな可視化に留められる
@@ -389,63 +399,73 @@ Phase1では**2段階の権限**を設定：
 
 # 9. API設計方針
 
-## 9.1 エンドポイント構成
+## 9.1 Supabase クライアントSDK によるデータ操作
 
-```
-# 認証
-POST   /api/auth/signup
-POST   /api/auth/login
-POST   /api/auth/logout
-GET    /api/auth/me
+LaravelのREST APIではなく、**Supabase JS クライアント**を直接使用する。
 
-# 犬管理
-GET    /api/dogs
-POST   /api/dogs
-GET    /api/dogs/:id
-PUT    /api/dogs/:id
-DELETE /api/dogs/:id
+```ts
+const supabase = useSupabaseClient()
 
-# 日次ログ
-GET    /api/dogs/:dogId/logs
-POST   /api/dogs/:dogId/logs
-GET    /api/dogs/:dogId/logs/:date
-PUT    /api/dogs/:dogId/logs/:date
-DELETE /api/dogs/:dogId/logs/:date
+// 認証
+await supabase.auth.signUp({ email, password })
+await supabase.auth.signInWithPassword({ email, password })
+await supabase.auth.signOut()
+await supabase.auth.getSession()
 
-# 写真
-POST   /api/logs/:logId/photos
-DELETE /api/photos/:id
+// 犬管理（RLSでユーザー分離）
+await supabase.from('dogs').select('*')
+await supabase.from('dogs').insert({ name, owner_user_id })
+await supabase.from('dogs').update({ name }).eq('id', dogId)
+await supabase.from('dogs').delete().eq('id', dogId)
 
-# スケジュール
-GET    /api/dogs/:dogId/schedules
-POST   /api/dogs/:dogId/schedules
-PUT    /api/schedules/:id
-DELETE /api/schedules/:id
+// 日次ログ
+await supabase.from('daily_logs')
+  .select('*')
+  .eq('dog_id', dogId)
+  .order('log_date', { ascending: false })
 
-# メンバー
-GET    /api/dogs/:dogId/members
-POST   /api/dogs/:dogId/members
-PUT    /api/members/:id
-DELETE /api/members/:id
-```
+// 写真（Supabase Storage）
+await supabase.storage
+  .from('dog-photos')
+  .upload(`${dogId}/${logId}/${filename}`, file)
 
-## 9.2 レスポンス形式
+await supabase.storage
+  .from('dog-photos')
+  .getPublicUrl(`${dogId}/${logId}/${filename}`)
 
-```json
-{
-  "success": true,
-  "data": { ... },
-  "message": "操作が完了しました"
-}
+// スケジュール
+await supabase.from('schedules')
+  .select('*').eq('dog_id', dogId)
+
+// メンバー
+await supabase.from('members')
+  .select('*, users(name, email)').eq('dog_id', dogId)
 ```
 
-エラー時：
-```json
-{
-  "success": false,
-  "error": "エラーメッセージ",
-  "code": "ERROR_CODE"
-}
+## 9.2 RLS ポリシー方針
+
+```sql
+-- dogs: 所有者またはメンバーのみアクセス可
+CREATE POLICY "dogs_access" ON dogs
+  USING (
+    owner_user_id = auth.uid()
+    OR EXISTS (
+      SELECT 1 FROM members
+      WHERE members.dog_id = dogs.id
+        AND members.user_id = auth.uid()
+    )
+  );
+
+-- daily_logs: 犬へのアクセス権があるユーザーのみ
+CREATE POLICY "logs_access" ON daily_logs
+  USING (
+    EXISTS (
+      SELECT 1 FROM dogs
+      WHERE dogs.id = daily_logs.dog_id
+        AND (dogs.owner_user_id = auth.uid()
+          OR EXISTS (SELECT 1 FROM members WHERE dog_id = dogs.id AND user_id = auth.uid()))
+    )
+  );
 ```
 
 ---

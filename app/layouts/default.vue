@@ -1,13 +1,21 @@
 <script setup lang="ts">
 import { useDogStore } from '~/composables/useDogStore'
+import { useAuthStore } from '~/stores/auth'
 
 const { loadDogs, initialized } = useDogStore()
+const auth = useAuthStore()
 
 onMounted(async () => {
+  await auth.init()
   if (!initialized.value) {
     await loadDogs()
   }
 })
+
+const handleSignOut = async () => {
+  await auth.signOut()
+  navigateTo('/login')
+}
 </script>
 
 <template>
@@ -26,6 +34,10 @@ onMounted(async () => {
         <span class="material-icons nav-icon">history</span>
         <span class="nav-label">履歴</span>
       </NuxtLink>
+      <button class="nav-item nav-btn" @click="handleSignOut" title="ログアウト">
+        <span class="material-icons nav-icon">logout</span>
+        <span class="nav-label">ログアウト</span>
+      </button>
     </nav>
   </div>
 </template>
@@ -89,6 +101,14 @@ a {
   font-size: 11px;
   gap: 2px;
   transition: color .15s;
+}
+
+.nav-btn {
+  background: none;
+  border: none;
+  cursor: pointer;
+  padding: 0;
+  font-family: inherit;
 }
 
 .nav-item.nav-active {
